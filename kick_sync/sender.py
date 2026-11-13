@@ -61,7 +61,10 @@ class GapFill:
 	count says: for WIN seconds every block arrives at least MIN later than the clock offset (ClockSync) expects. Then
 	that much audio is put back (a copy of the last few ms, so no silence step looks like a hit), and the kick times
 	line up with what is heard again. Short stalls (blocks late, then catching up) aren't filled: they don't last WIN."""
-	WIN, MIN, MAX = 0.25, 0.008, 0.10
+	# WIN 1.0 s (1.1.0: 0.25): on a busy computer Windows hands audio over late in bursts of a few hundred ms; with
+	# 0.25 s those were 'filled' as lost audio and the beat drifted. Real loss keeps the blocks late for good, so it is
+	# still filled, about 1 s after it happens.
+	WIN, MIN, MAX = 1.0, 0.008, 0.10
 
 	def __init__(self, sr, ch=2):
 		import numpy as np

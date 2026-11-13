@@ -101,6 +101,12 @@ python tests/chain_test.py my_set.wav   # your own recording through the whole l
 
 ## What's new
 
+**1.2.0**
+- No more beat drift on a busy computer: audio that Windows hands over late (not lost) is no longer "repaired" as lost
+  audio. Real loss is still put back, about 1 s after it happens.
+- A click in the kick-sync window can't freeze it anymore (Windows console QuickEdit is switched off).
+- The first kick after a long breakdown gets its instant beat again even if a stray hit fired one earlier in the break.
+
 **1.1.0**
 - Kick-only rule: beats stop when the kick stops (1.0 kept beating through breakdowns) and come back with it.
 - First kick after a break flashes at once; one guess per break, so other hits can't keep firing.

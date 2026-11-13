@@ -468,10 +468,14 @@ class KickTracker:
 		"""The kick is gone; it comes back on the grid: its beat can't be predicted (it wasn't there on the beat
 		before), so fire it the moment its attack is heard (~60 ms later than a predicted beat, but on that kick)."""
 		# a steady run before the gap (one stray hit in the gap doesn't count as a new run)
-		if self.idis or self.streak > 0 or max(self.prevrun, self.prun2) < 4 or self.krise <= 0 or len(self.H) < 20:
+		if self.streak > 0 or max(self.prevrun, self.prun2) < 4 or self.krise <= 0 or len(self.H) < 20:
 			return
 		P = self.period
 		g = self.next - P if self.next - self.t > P / 2 else self.next   # nearest grid beat
+		# an instant beat that wasn't a kick blocks the next ones for 16 beats only: a later return (the real one, after
+		# a long breakdown) gets its instant beat again
+		if self.idis and g - self.ifired < 16 * P:
+			return
 		if abs(self.t - g) > 0.03 or abs(g - self.ifired) < 0.5 * P:
 			return
 		if self.kick_before(g):

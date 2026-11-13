@@ -58,8 +58,24 @@ def record(name, path, secs):
 		w.writeframes((np.clip(x, -1, 1) * 32767).astype('<i2').tobytes())
 	print(f'saved {path} ({secs:.0f} s)')
 
+def no_quickedit():
+	# Windows console 'QuickEdit': one click in the window starts a text selection and freezes the program until Esc -
+	# the beats stop dead. Switch it off for this window.
+	if os.name != 'nt':
+		return
+	try:
+		import ctypes
+		k32 = ctypes.windll.kernel32
+		h = k32.GetStdHandle(-10)
+		mode = ctypes.c_uint32()
+		if k32.GetConsoleMode(h, ctypes.byref(mode)):
+			k32.SetConsoleMode(h, (mode.value & ~0x0040) | 0x0080)
+	except Exception:
+		pass
+
 def run(args):
 	os.makedirs(HOME, exist_ok=True)
+	no_quickedit()
 	lead = args.lead if args.lead is not None else (float(open(LEAD_FILE).read()) if os.path.exists(LEAD_FILE) else 60.0)
 	# only one copy per OSC port: a second one just closes
 	lock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
