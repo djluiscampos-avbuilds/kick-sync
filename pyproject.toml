@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kick-sync"
-version = "1.2.0"
-description = "Live beat sync from the kick drum for visuals: listens to your DJ audio, sends every beat over OSC (TouchDesigner, Resolume, Max, ...)."
+version = "1.3.0rc1"
+description = "Live beat sync from the kick drum for visuals: listens to your DJ audio, sends kick triggers over OSC (TouchDesigner, Resolume, Max, ...)."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "DJ Luis Campos" }]

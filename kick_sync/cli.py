@@ -111,6 +111,10 @@ def run(args):
 				continue
 			while time.perf_counter() < target:
 				pass
+			# Recheck the same target after the final wait, as in the live sender.
+			confirmed = snd.due(time.perf_counter(), clock['off'], state['lead'] / 1000.0)
+			if not confirmed or confirmed[1] != a or confirmed[0] > time.perf_counter():
+				continue
 			n += 1
 			osc.send_message('/beat', [n, round(tr.bpm, 2), time.perf_counter()])
 			snd.mark(a)

@@ -1,19 +1,8 @@
-# Kick-only beat tracker, streaming: feed it audio blocks, it keeps a beat grid on the kick drum and says, beat by
-# beat, whether the kick is really there. Used by cli.py (live) and by the tests (offline), so what is tested is
-# exactly what runs live.
-#
-# The rule:  kick plays -> beats.  kick stops -> beats stop.  kick returns -> straight back on the beat
-# at the right tempo.  Whatever else plays (pads, voice, bass, hats) never makes a beat.
-#
-#   1. kick score (1 kHz): a kick's attack jumps at 100-200 Hz and fades fast as its pitch drops, then its body swells
-#      at 30-60 Hz within ~100 ms. Score = attack rise x body swell x fast fade (pads, voice, bass and hats don't do
-#      all three). Known 110 ms late; fine, beats are predicted.
-#   2. the grid (tempo + position) comes only from kicks: locked at the start (instant start after silence: the first
-#      three kicks; mid-music: the score's autocorrelation), then every real kick nudges it (phase-locked loop).
-#   3. at each grid beat the score is checked in a +-45 ms window: is the kick there? A beat goes out only if the kick
-#      was there on the beat before. No kick -> no beat, from the next beat on.
-#   4. kick gone, then back: on the same grid -> beats continue from the next beat. Somewhere else (a new track, a new
-#      tempo) -> three real kicks in a row give the new tempo and position, and the beats continue from there.
+"""Streaming kick analysis for steady grids and repeating uneven kick patterns.
+
+The attack, bass swell and pitch drop provide evidence. A phase estimate or
+repeating interval sequence supplies advance timing when supported by audio.
+"""
 import math
 import numpy as np
 
@@ -43,20 +32,54 @@ class Biquad:
 		return out
 
 
+class KickPattern:
+	"""Infer one next onset from two matching sequences of confirmed kick times."""
+	def __init__(self):
+		self.times = []
+		self.next = None
+
+	def observe(self, t):
+		if self.times and t - self.times[-1] > 1.5:
+			self.times = []
+		self.next = None
+		self.times = (self.times + [t])[-32:]
+		q = self.times
+		for n in range(2, len(q)//2 + 1):
+			previous, current = q[-2*n:-n], q[-n:]
+			spans = [b-a for a,b in zip(previous,current)]
+			span = sorted(spans)[n//2]
+			if n == 2 and (len(q)<6 or abs(q[-3]-q[-5]-span) > .035 or abs(q[-4]-q[-6]-span) > .035):
+				continue
+			if max(abs(s-span) for s in spans) > .035:
+				continue
+			gaps = [b-a for a,b in zip([previous[-1]]+current, current)]
+			# Leave ordinary straight runs on the existing phase tracker.
+			if min(gaps) < .18 or max(gaps) > 1.5 or max(gaps)-min(gaps) < .080:
+				continue
+			self.next = current[0] + span
+			return
+
+	def expire(self, now):
+		if self.next is not None and now > self.next + .20:
+			self.next = None
+
+
+
+
 class KickTracker:
 	DEC = 8               # 44.1 kHz -> 5.5 kHz
 	ORATE = 1000.0        # score history rate (Hz)
 	HIST = 8.0            # seconds of history for the first lock
 	D = 110               # score delay (ms): how far ahead the body swell is looked for
-	BPM_LO, BPM_HI = 60.0, 220.0       # any tempo
+	BPM_LO, BPM_HI = 50.0, 220.0       # any tempo (50: a 120 BPM track with the kick on 1 and 3 kicks at 60 a minute)
 	SILENCE = 0.0005      # RMS below this = stopped (a stopped player = exactly 0; music between kicks ~0.005)
 	KP, KI, PCAP = 0.3, 0.05, 0.012    # phase-locked loop: phase gain, tempo gain, max move per kick (s)
 	W = 0.045             # the kick is looked for within +-45 ms of each grid beat
 	SWEEP = 1.4           # a kick's pitch drops: 0-25 ms after it starts vs 50-100 ms, at least 1.5x (measured on the
-	                      # real club music: real kicks 1.7-2.2x; bass, pads, voice hold their pitch ~1.0x)
+	                      # user's music: real kicks 1.7-2.2x; bass, pads, voice hold their pitch ~1.0x)
 	FLOOR = 2.0           # absolute kick score below this is never a kick (noise / quiet pads)
 	PRES = 0.2            # ...and counts as there when its absolute kick score is at least 20% of this track's typical
-	                      # kick (measured on real club music: real kicks 19-31, a pads-only section 0-1.3)
+	                      # kick (measured on the user's music: real kicks 19-31, a pads-only section 0-1.3)
 
 	def __init__(self, sr):
 		self.sr = sr
@@ -90,7 +113,14 @@ class KickTracker:
 
 	def clear(self):
 		"""No grid: nothing is sent until the next kicks are locked."""
-		self.locked = False
+		self.generation = getattr(self, "generation", 0) + 1
+		self.shapes = []
+		self.last_match = -10.
+		self.last_offset = -10.
+		self.slots = []
+		self.pattern = KickPattern()
+		self.support = self.t
+		self._tracking = False
 		self.next = self.onext = None          # the next grid beat (audio seconds); onext = the same, for the sender
 		self.lastchk = -100.0                  # last grid beat that was checked for a kick
 		self.streak = 0                        # grid beats in a row that had their kick (0 = the kick is gone)
@@ -99,6 +129,7 @@ class KickTracker:
 		self.offs = []                         # much stronger kicks off the grid just after a return
 		self.gpv = 0.0                         # level of the last hit on the grid
 		self.qon, self.qlast, self.qmax = [], -1.0, 0.0
+		self.q5 = []                           # last 5 kicks (lock on their average spacing)
 		self.relock = None
 		self.mid = 0
 		self.ret = None                        # time of the kick that came back on the grid after a gap
@@ -128,7 +159,7 @@ class KickTracker:
 		if float(np.sqrt(np.mean(x * x))) < self.SILENCE:
 			self.quiet_s += len(x) / self.sr
 			if self.quiet_s > 0.15:
-				if self.locked or self.qon:
+				if self._tracking or self.qon:
 					self.clear()
 				self.armed = True
 		else:
@@ -204,13 +235,97 @@ class KickTracker:
 		if self.osig and len(self.osig) % 50 == 0:
 			self.thr = max(self.FLOOR, 0.25 * max(self.osig[-2000:]))
 		ts = self.t - self.D / self.ORATE                  # time of the newest score entry
-		if self.locked:
+		if self._tracking:
+			self._transition_hit()
 			self._instant_return()
-		if self.armed and not self.locked:
+		if self.armed and not self._tracking:
 			self._quick_start()
-		if self.locked:
+		if self._tracking:
 			self._check_beat(ts)
 		self._kick_detect(s, ts)
+		self.pattern.expire(self.t)
+		if self._tracking and self.pattern.next is None and self.t-self.support > 12:
+			self.clear()
+			self.cand = None
+			self.thr = self.FLOOR
+			self.armed = False
+			self.outbox.clear()
+		if (self._tracking and self.pattern.next is None and self.t-self.support > 2.6
+				and len(self.kicks) >= 2 and self.kicks[-2] > self.support
+				and self.t-self.kicks[-2] < 2.6 and .17 < self.t-self.kicks[-1] < .20):
+			self._recover()
+
+	@property
+	def irregular(self):
+		return len(self.slots) >= 4 and self.slots.count(False) >= 2 and self.streak < 3
+
+	@property
+	def locked(self):
+		# A dormant phase reference can help after a breakdown but is not a live lock.
+		return self.pattern.next is not None or (self._tracking and self.t-self.support <= 2.6)
+
+	def _signature(self, start):
+		# The filter buffer may already include the rest of the current input block.
+		i = round(start*self.fs) - (self.zn-len(self.zb))
+		n = round(.018*self.fs)
+		if i < 0 or i+n > len(self.zb):
+			return None
+		x = np.asarray(self.zb[i:i+n])
+		rms = np.linalg.norm(x)
+		if rms < .002*math.sqrt(n):
+			return None
+		return x/rms
+
+	def _transition_hit(self):
+		# Only during a broken run. Match the waveform of a recently verified kick.
+		if not any(self.slots[-4:]) or not self.shapes or self.t-self.last_match < .12 or self.quiet_s > 0:
+			return
+		if self.streak >= 3 or False not in self.slots[-4:]:
+			return
+		if self.pattern.next is not None and abs(self.pattern.next-self.t) < .10:
+			return
+		if len(self.H) < 25 or max(self.H[-16:]) < 1.5*min(self.H[-25:-14]):
+			return
+		x = self._signature(self.t-.018)
+		if x is None:
+			return
+		for k, ref in reversed(self.shapes):
+			if self.t-k > 5:
+				break
+			if x @ ref > .989 and max(self.H[-16:]) > .55*self.krise:
+				self.last_match = self.t
+				self.outbox.append(self.t)
+				return
+
+
+	def _recover(self):
+		"""Drop a stale grid without restarting the input or resetting the audio clock."""
+		b,c = self.kicks[-2:]
+		interval = c-b
+		if len(self.kicks)>=3 and self.kicks[-3] > self.support and abs(b-self.kicks[-3]-interval) < .035:
+			interval = (c-self.kicks[-3])/2
+		else:
+			# An independently verified middle attack can supply the third observation.
+			interval /= 2
+			mid = b+interval
+			score, hit = self._peak(mid, .022)
+			if abs(hit-mid) > .012 or score < max(self.FLOOR,.45*self.kstr) or self.sweep(mid) < self.SWEEP:
+				return
+		# A breakdown may leave a regular offbeat bass pulse alone.
+		# Demand a fourth observation before shifting a stable grid by half a cycle.
+		phase = abs((c-self.next+self.period/2)%self.period-self.period/2)
+		if phase > .39*self.period and abs(interval-self.period)<.03*self.period:
+			if len(self.kicks)<4 or abs(self.kicks[-4]+3*interval-c)>.035:
+				return
+		if not .27 < interval < 1.20:
+			return
+		self.clear()
+		self.outbox.clear()
+		self.cand = None
+		self.thr = self.FLOOR
+		self.armed = False
+		self._lock(c, interval)
+		self.support = self.t
 
 	# ---- is the kick there on this beat? ----
 	def _check_beat(self, ts):
@@ -236,6 +351,7 @@ class KickTracker:
 		sure = pv > 0 and pv >= 0.4 * self.kstr and self.sweep(g + e) >= 1.3      # a kick: strong and its pitch drops
 		# a strong hit whose pitch drop wasn't clear (layers on top) counts, if one of the 2 beats before was sure
 		maybe = not sure and self.lastsure > 0 and self.kstr > 0 and pv >= self.PRES * self.kstr
+		self.slots = (self.slots + [bool(sure or maybe)])[-8:]
 		self.lastsure = 2 if sure else max(0, self.lastsure - 1)
 		if sure:
 			self.idis = False
@@ -271,6 +387,7 @@ class KickTracker:
 				rk = max(self.rsig[max(0, i0 + k - 5):i0 + k + 6])          # this kick's attack rise
 				self.krise = rk if self.krise == 0 else self.krise + (rk - self.krise) * 0.2
 			self.streak += 1
+			self.support = self.t
 			self.lastpres = g
 			# half-speed guard: real kicks also landing exactly halfway between beats -> the tempo is double
 			m0 = len(o) - 1 - int(round((ts - (g - P / 2 - self.W)) * self.ORATE))
@@ -283,7 +400,7 @@ class KickTracker:
 			else:
 				midkick = False
 			self.mid = self.mid + 1 if midkick else 0
-			if self.mid >= 1 and P / 2 > 60.0 / self.BPM_HI:
+			if self.mid >= 3 and P / 2 > 60.0 / self.BPM_HI:
 				self.period = self.base = P / 2
 				if self.next - P / 2 > self.t:
 					self.next -= P / 2
@@ -300,17 +417,17 @@ class KickTracker:
 			self._wide_check(g, P, pv)
 
 	def kick_before(self, a):
-		"""Send the beat at time a? If the kick was there on the beat before (checked by then: a beat's window is
-		complete ~0.16 s after it, and beats are at least 0.27 s apart). One kick skipped in a steady pattern (a fill)
-		doesn't stop the beat: two missing in a row do."""
+		"""Check the previous grid slot only when a steady run supports prediction."""
 		P = self.period
+		if self.irregular and self.t-self.last_offset < 1.6 and self.slots[-5:].count(True) >= 2:
+			return False
 		if a - 4 * P < self.lastchk < a - 1.3 * P:
 			return self.streak >= 1          # that beat's check isn't done yet (audio arriving late): go by the last one
 		if abs(self.lastchk - (a - P)) >= 0.3 * P:
 			return False
-		if self.streak >= 1:
-			return True
-		return self.prevrun >= 4 and abs(self.lastpres - (a - 2 * P)) < 0.3 * P
+		# the kick was there on the beat before -> send; it wasn't -> don't (2026-11-20, the user's rule: kick stops,
+		# beat stops - the old 'one missing kick may be a fill' allowance gave a 2nd flash on silence after every stop)
+		return self.streak >= 1
 
 	# ---- instant start: music begins after silence ----
 	def _quick_start(self):
@@ -339,7 +456,8 @@ class KickTracker:
 		self.offk = []
 		self.mid = 0
 		self.lastsure = 2
-		self.locked = True
+		self.support = self.t
+		self._tracking = True
 
 	def _first_lock(self, k):
 		"""No grid yet: lock from real (confirmed) kicks. After pressing play, two kicks are enough; starting in the
@@ -351,14 +469,30 @@ class KickTracker:
 			I = q[-1] - q[-2]
 			# a kick missed in between? (then the two are two beats apart): look for it halfway
 			pm, tm = self._peak(q[-2] + I / 2, self.W)
-			if I / 2 > lo and (I > 0.6 or (pm >= 0.5 * self._peak(k, 0.01)[0] and self.sweep(tm) >= 1.3)):
-				I /= 2                                 # under 100 BPM: two beats apart (dance music), one kick missed
+			# only if a kick is really heard halfway (2026-11-20: a 122 BPM intro with the kick on 1 and 3 was locked at
+			# double speed and every flash fell on the empty beats between the kicks). A kick every other beat is a beat:
+			# when the kick fills in later, the half-speed guard in _check_beat doubles the tempo.
+			strong = pm >= 0.5 * self._peak(k, 0.01)[0]
+			if I / 2 > lo and strong and self.sweep(tm) >= self.SWEEP:
+				I /= 2
 			self._lock(k, I)
 			self.armed = False
 		elif len(q) == 3:
 			i1, i2 = q[1] - q[0], q[2] - q[1]
 			if lo < i1 < hi and abs(i1 - i2) < 0.03 * i1:
 				self._lock(k, (i1 + i2) / 2.0)
+				return
+		# 5 kicks whose spacings agree on average (2026-11-20, caught live: a track alternating two kick sounds was
+		# timed 20 ms early / late in turn - spacings 0.46, 0.50, 0.46, 0.50 - and never locked): lock on the average,
+		# the grid placed through all five (a straight-line fit), so it sits on the real, even pulse
+		self.q5 = (self.q5 + [k])[-5:]
+		if not self._tracking and len(self.q5) == 5:
+			iv = np.diff(self.q5)
+			m = float(iv.mean())
+			if lo < m < hi and float(np.max(np.abs(iv - m))) < 0.12 * m:
+				j = np.arange(5)
+				t0 = float(np.mean(np.asarray(self.q5) - j * m))
+				self._lock(t0 + 4 * m, m)
 
 	# ---- individual kicks (peaks of the score): used only while the kick is gone, to find where it came back ----
 	def _kick_detect(self, s, t):
@@ -376,7 +510,15 @@ class KickTracker:
 					return
 				self.lastkick = k
 				self.kicks.append(k)
-				if self.locked:
+				shape = self._signature(k-.003)
+				if shape is not None and ks >= .52*self.kstr:
+					self.shapes = (self.shapes + [(k,shape)])[-8:]
+					if self._tracking and abs((k-self.next+self.period/2)%self.period-self.period/2) > .075:
+						self.last_offset = k
+				self.pattern.observe(k)
+				if self._tracking and not self.irregular:
+					self.pattern.next = None
+				if self._tracking:
 					self._locked_kick(k, t)
 				else:
 					self._first_lock(k)
@@ -468,12 +610,15 @@ class KickTracker:
 		"""The kick is gone; it comes back on the grid: its beat can't be predicted (it wasn't there on the beat
 		before), so fire it the moment its attack is heard (~60 ms later than a predicted beat, but on that kick)."""
 		# a steady run before the gap (one stray hit in the gap doesn't count as a new run)
+		if self.pattern.next is not None:
+			return
 		if self.streak > 0 or max(self.prevrun, self.prun2) < 4 or self.krise <= 0 or len(self.H) < 20:
 			return
 		P = self.period
 		g = self.next - P if self.next - self.t > P / 2 else self.next   # nearest grid beat
-		# an instant beat that wasn't a kick blocks the next ones for 16 beats only: a later return (the real one, after
-		# a long breakdown) gets its instant beat again
+		# an instant beat that wasn't a kick blocks the next ones only for a few beats: a later return (the real one,
+		# after a long breakdown) gets its instant beat again (2026-11-12: 3 of 11 returns were blocked by an old miss;
+		# 16 beats: no extra false flashes on the test set, 4 beats gave 6)
 		if self.idis and g - self.ifired < 16 * P:
 			return
 		if abs(self.t - g) > 0.03 or abs(g - self.ifired) < 0.5 * P:
@@ -518,10 +663,11 @@ class KickTracker:
 		self.wide = off
 
 	def _halfway(self, k2, I):
-		"""Kick 2 says another tempo, but one early/late kick says the same: aim kick 3 halfway between the two
-		(either way it's off by half as much), and let kick 3 decide."""
+		"""Try a provisional interval until the third kick confirms or rejects it."""
 		P = self.period
-		nx = k2 + (P + I) / 2.0
+		# On a large change, bound the carry-over from the old tempo.
+		# Only the next observation can commit the period change.
+		nx = k2 + I + max(-.002, min(.002, (P-I)/2))
 		while nx <= self.t:
 			nx += P
 		self.next = self.onext = nx
@@ -602,7 +748,8 @@ class KickTracker:
 		self.onext = self.next
 		self.lastchk = self.next - period - 1.0          # nothing checked yet: beats start once a kick is confirmed
 		self.streak = 0
-		self.locked = True
+		self.support = self.t
+		self._tracking = True
 
 	@property
 	def bpm(self):
