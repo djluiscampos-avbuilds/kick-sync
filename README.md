@@ -1,6 +1,15 @@
-# Kick Sync 1.3 release candidate
+<p align="center">
+  <img src="assets/kick-sync.png" width="420" alt="Kick Sync by DJ Luis Campos — a cyan kick waveform over a violet vinyl disc">
+</p>
 
-Kick Sync listens to a live audio input and sends OSC triggers for DJ visuals. Created by DJ Luis Campos.
+# Kick Sync 1.3 RC1 — Free kick triggers for DJs and VJs
+
+**Use the kick drum in a live mix to drive your visuals.** Kick Sync is a free, open-source Python tool by DJ Luis Campos. It listens to your mixer or audio interface and sends `/beat` triggers over OSC. No manual BPM entry or MIDI clock required.
+
+- **For DJs** — Use the included TouchDesigner receiver to make your logo pulse or light up a scene.
+- **For VJs** — Route triggers to your own OSC setup and adjust the timing to compensate for display latency.
+
+[Download the source ZIP](https://github.com/djluiscampos-avbuilds/kick-sync/archive/refs/heads/master.zip) · [Installation](#install) · [TouchDesigner setup](#touchdesigner)
 
 ## Timing and limits
 
